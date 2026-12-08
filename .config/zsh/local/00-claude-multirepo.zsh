@@ -18,6 +18,8 @@
 #   - どちらの場合も新しいペインで claude を --add-dir 付きで起動する
 # herdr が無ければ何もせず現在のシェルで cd && claude する（従来動作）。
 # 無効化: cw -l/--local、または CLAUDE_MR_HERDR=0
+#
+# cw -a/--agent cursor <preset>（または cwc-<preset>）で claude の代わりに cursor-agent を起動する。
 
 typeset -gA CLAUDE_MR_PRESETS CLAUDE_MR_DESC 2>/dev/null
 typeset -ga CLAUDE_MR_HEAVY 2>/dev/null
@@ -45,7 +47,7 @@ _cw_list() {
     print -u2 -r -- "    'cw edit' で $CLAUDE_MR_CONFIG を編集できます"
     return 1
   fi
-  print -r -- "usage: cw [-n|--dry-run] [-l|--local] [-b|--background] <preset> [claude args...]"
+  print -r -- "usage: cw [-n|--dry-run] [-l|--local] [-b|--background] [-a|--agent claude|cursor] <preset> [agent args...]"
   print -r -- "       cw list           プリセット一覧（引数なしと同じ）"
   print -r -- "       cw edit           ワークスペース定義を \$EDITOR で編集して再読み込み"
   print -r -- "  herdr が動いていれば workspace 連携、なければ現シェルで起動"
@@ -129,26 +131,34 @@ TEMPLATE
     return 1
   fi
 
-  # 削除されたプリセットの cw-<name> が残らないよう、旧キーを控えておく
+  # 削除されたプリセットの cw-<name> / cwc-<name> が残らないよう、旧キーを控えておく
   local -a old_presets=(${(k)CLAUDE_MR_PRESETS})
   source "$f" || { print -u2 -r -- "cw: 再読み込みに失敗: $f"; return 1 }
   cw_reload
 
   local p
   for p in $old_presets; do
-    (( ${+CLAUDE_MR_PRESETS[$p]} )) || unfunction "cw-$p" 2>/dev/null
+    (( ${+CLAUDE_MR_PRESETS[$p]} )) || unfunction "cw-$p" "cwc-$p" 2>/dev/null
   done
 
   print -r -- "cw: 再読み込みしました ($f) — プリセット ${#CLAUDE_MR_PRESETS} 件"
 }
 
 cw() {
-  local dry=0 force_local=0 background=0
-  while [[ "$1" == (-n|--dry-run|-l|--local|-b|--background) ]]; do
+  local dry=0 force_local=0 background=0 agent=claude
+  while [[ "$1" == (-n|--dry-run|-l|--local|-b|--background|-a|--agent) ]]; do
     case "$1" in
       -n|--dry-run)    dry=1 ;;
       -l|--local)      force_local=1 ;;
       -b|--background) background=1 ;;
+      -a|--agent)
+        if [[ "$2" != (claude|cursor) ]]; then
+          print -u2 -r -- "cw: $1 には claude か cursor を指定してください${2:+（指定値: $2）}"
+          return 1
+        fi
+        agent="$2"
+        shift
+        ;;
     esac
     shift
   done
@@ -176,6 +186,15 @@ cw() {
 
   local basedir="$CLAUDE_MR_ROOT/$base"
   [[ -d "$basedir" ]] || { print -u2 -r -- "cw: 起点が存在しない: $basedir"; return 1; }
+
+  local agent_cmd=claude
+  if [[ "$agent" == cursor ]]; then
+    agent_cmd=cursor-agent
+    if ! command -v cursor-agent >/dev/null 2>&1; then
+      print -u2 -r -- "cw: cursor-agent が見つかりません"
+      (( dry )) || return 1
+    fi
+  fi
 
   local -a args herdr_args missing added
   local load_rules=1 r d
@@ -205,7 +224,7 @@ cw() {
     [[ -z "$ws_id" ]] && ws_is_new=1
   fi
 
-  print -r -- "▸ ${preset}: ${base}$( (( $#added )) && print -n -- " ← ${(j:, :)added}")"
+  print -r -- "▸ ${preset}: ${base}$( (( $#added )) && print -n -- " ← ${(j:, :)added}")$( [[ "$agent" == cursor ]] && print -n -- ' [cursor]')"
   print -r -- "  追加 rules/CLAUDE.md: $( (( load_rules )) && print -n 読む || print -n "読まない (${(j:, :)CLAUDE_MR_HEAVY})")"
   if (( via_herdr )); then
     print -r -- "  経路: herdr workspace \"$base\"$( (( ws_is_new )) && print -n ' (新規作成)' || print -n " ($ws_id に新規タブ)")"
@@ -215,15 +234,15 @@ cw() {
 
   if (( dry )); then
     if (( via_herdr )); then
-      print -r -- "  \$ herdr $( (( ws_is_new )) && print -n -- "workspace create --label $base" || print -n -- "tab create --workspace $ws_id") --cwd $basedir ... && herdr agent start cw-${preset}-<pane> --kind claude --pane <pane> -- ${(j: :)herdr_args} $*"
+      print -r -- "  \$ herdr $( (( ws_is_new )) && print -n -- "workspace create --label $base" || print -n -- "tab create --workspace $ws_id") --cwd $basedir ... && herdr agent start cw-${preset}-<pane> --kind ${agent} --pane <pane> -- ${(j: :)herdr_args} $*"
     else
-      print -r -- "  \$ cd $basedir && ${envp:+${(j: :)envp} }claude ${(j: :)args} $*"
+      print -r -- "  \$ cd $basedir && ${envp:+${(j: :)envp} }${agent_cmd} ${(j: :)args} $*"
     fi
     return 0
   fi
 
   if (( ! via_herdr )); then
-    ( cd "$basedir" && "${envp[@]}" claude "${args[@]}" "$@" )
+    ( cd "$basedir" && "${envp[@]}" "$agent_cmd" "${args[@]}" "$@" )
     return $?
   fi
 
@@ -257,7 +276,7 @@ cw() {
   preset_safe="${preset_safe[1,15]}"
   local name="cw-${preset_safe}-$$-${RANDOM}" start_resp waited=0
   while true; do
-    start_resp=$(herdr agent start "$name" --kind claude --pane "$pane_id" -- "${herdr_args[@]}" "$@" 2>&1)
+    start_resp=$(herdr agent start "$name" --kind "$agent" --pane "$pane_id" -- "${herdr_args[@]}" "$@" 2>&1)
     jq -e '.result.type=="agent_started"' >/dev/null 2>&1 <<<"$start_resp" && break
     if jq -e '.error.code=="agent_pane_busy"' >/dev/null 2>&1 <<<"$start_resp"; then
       sleep 0.4; (( waited += 400 ))
@@ -274,11 +293,12 @@ cw() {
   print -r -- "  → herdr workspace \"$base\" ($ws_id) / pane $pane_id で起動しました"
 }
 
-# プリセット名から cw-<name> を自動生成（ローカル設定の読み込み後に呼ぶ）
+# プリセット名から cw-<name> と cwc-<name>（cursor-agent 版）を自動生成（ローカル設定の読み込み後に呼ぶ）
 cw_reload() {
   local p
   for p in ${(k)CLAUDE_MR_PRESETS}; do
     eval "cw-${p}() { cw ${p} \"\$@\" }"
+    eval "cwc-${p}() { cw -a cursor ${p} \"\$@\" }"
   done
 }
 
